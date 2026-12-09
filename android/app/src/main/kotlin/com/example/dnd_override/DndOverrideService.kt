@@ -8,12 +8,9 @@ import android.content.SharedPreferences
 import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
-import android.os.VibrationEffect
-import android.os.Vibrator
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 
@@ -22,17 +19,25 @@ class DndOverrideService : NotificationListenerService() {
     companion object {
         const val PREFS_NAME = "dnd_override_prefs"
         const val KEY_KEYWORDS = "keywords"
-        const val TEST_EXTRA = "dnd_override_test"
-        const val RINGTONE_EXTRA = "dnd_override_ringtone"
-        const val PERSISTENT_EXTRA = "dnd_override_persistent"
-        const val STATUS_CHANNEL = "dnd_override_status"
-        const val STATUS_NOTIF_ID = 7001
+        const val KEY_OVERRIDE_ENABLED = "overrideEnabled"
+        const val OVERRIDE_CHANNEL_ID = "dnd_override_alerts"
+        const val OVERRIDE_NOTIFICATION_ID = 7002
+        private const val OVERRIDE_TRANSIENT_TIMEOUT_MS = 1000L
 
         @Volatile
         private var serviceConnected: Boolean = false
 
         @Volatile
         var lastDebugInfo: String = "none"
+
+        @Volatile
+        private var refreshingPersistentStatus: Boolean = false
+
+        private val handler by lazy { Handler(Looper.getMainLooper()) }
+        private val outputLock = Any()
+        private var pendingCancel: Runnable? = null
+        private var activeRingtone: Ringtone? = null
+        private var pendingRingtoneStop: Runnable? = null
 
         fun isServiceConnected(): Boolean = serviceConnected
 
@@ -44,6 +49,20 @@ class DndOverrideService : NotificationListenerService() {
 
         fun setKeywords(ctx: Context, keywords: List<String>) {
             prefs(ctx).edit().putStringSet(KEY_KEYWORDS, keywords.toSet()).apply()
+        }
+
+        fun isOverrideEnabled(ctx: Context): Boolean =
+            prefs(ctx).getBoolean(KEY_OVERRIDE_ENABLED, true)
+
+        fun setOverrideEnabled(ctx: Context, enabled: Boolean) {
+            synchronized(outputLock) {
+                prefs(ctx).edit().putBoolean(KEY_OVERRIDE_ENABLED, enabled).apply()
+                if (enabled) {
+                    refreshPersistentStatus(ctx)
+                } else {
+                    cancelDisabledOutput(ctx)
+                }
+            }
         }
 
         fun normalizeArabic(s: String): String {
@@ -59,78 +78,187 @@ class DndOverrideService : NotificationListenerService() {
             return t
         }
 
-        fun resolveSound(ctx: Context, sbn: StatusBarNotification): android.net.Uri? {
-            val n = sbn.notification
-            if (n.sound != null) return n.sound
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val ch = (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
-                    .getNotificationChannel(n.channelId)
-                if (ch?.sound != null) return ch.sound
-            }
-            return null
+        fun registerNotificationChannels(ctx: Context) {
+            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O) return
+
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val statusChannel = NotificationChannel(
+                DndStatusService.CHANNEL_ID,
+                "DnD Override Status",
+                NotificationManager.IMPORTANCE_HIGH,
+            )
+            statusChannel.description = "Shows when DnD override is active"
+            statusChannel.setShowBadge(false)
+
+            val overrideChannel = NotificationChannel(
+                OVERRIDE_CHANNEL_ID,
+                "DnD Override",
+                NotificationManager.IMPORTANCE_HIGH,
+            )
+            overrideChannel.description = "Keyword and test output"
+            overrideChannel.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION), null)
+            overrideChannel.enableVibration(true)
+            overrideChannel.setBypassDnd(true)
+
+            nm.createNotificationChannel(statusChannel)
+            nm.createNotificationChannel(overrideChannel)
         }
 
-        private val handler = Handler(Looper.getMainLooper())
-
-        fun triggerOverride(ctx: Context, soundUri: android.net.Uri? = null, useRingtone: Boolean = false) {
-            vibrate(ctx)
-            wakeScreen(ctx)
-            if (useRingtone) {
-                playRingtoneOnly(ctx)
-            } else {
-                playSound(ctx, soundUri)
-            }
-        }
-
-        private fun playSound(ctx: Context, soundUri: android.net.Uri?) {
-            try {
-                var uri = soundUri
-                var r = if (uri != null) RingtoneManager.getRingtone(ctx.applicationContext, uri) else null
-                if (r == null) {
-                    uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-                        ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                    r = if (uri != null) RingtoneManager.getRingtone(ctx.applicationContext, uri) else null
+        fun triggerOverride(ctx: Context, keepVisible: Boolean = false) {
+            synchronized(outputLock) {
+                if (!isOverrideEnabled(ctx)) {
+                    cancelDisabledOutput(ctx)
+                    return
                 }
-                try { r?.streamType = AudioManager.STREAM_ALARM } catch (_: Exception) { }
-                try {
-                    val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                    val max = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
-                    am.setStreamVolume(AudioManager.STREAM_ALARM, max, 0)
-                } catch (_: Exception) { }
-                r?.play()
-                val rr = r
-                handler.postDelayed({
-                    try { rr?.stop() } catch (_: Exception) { }
-                }, 5000L)
-            } catch (_: Exception) { }
+
+                val appCtx = ctx.applicationContext
+                val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val builder = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                    Notification.Builder(appCtx, OVERRIDE_CHANNEL_ID)
+                } else {
+                    Notification.Builder(appCtx)
+                }
+                val notification = builder
+                    .setContentTitle("DnD Override")
+                    .setContentText("DnD Override")
+                    .setSmallIcon(android.R.drawable.ic_dialog_info)
+                    .setCategory(Notification.CATEGORY_ALARM)
+                    .setOnlyAlertOnce(false)
+                    .setOngoing(false)
+                    .setAutoCancel(!keepVisible)
+                    .setPriority(Notification.PRIORITY_HIGH)
+                    .build()
+                cancelTransientOverride(appCtx)
+                if (!isOverrideEnabled(appCtx)) {
+                    cancelDisabledOutput(appCtx)
+                    return
+                }
+                nm.notify(OVERRIDE_NOTIFICATION_ID, notification)
+                wakeScreen(appCtx)
+
+                if (!keepVisible) {
+                    val cancelRunnable = Runnable { cancelTransientOverride(appCtx) }
+                    pendingCancel = cancelRunnable
+                    handler.postDelayed(cancelRunnable, OVERRIDE_TRANSIENT_TIMEOUT_MS)
+                }
+                refreshPersistentStatus(appCtx)
+            }
+        }
+
+        fun cancelTransientOverride(ctx: Context) {
+            synchronized(outputLock) {
+                pendingCancel?.let { handler.removeCallbacks(it) }
+                pendingCancel = null
+                val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.cancel(OVERRIDE_NOTIFICATION_ID)
+            }
+        }
+
+        fun cancelDisabledOutput(ctx: Context) {
+            synchronized(outputLock) {
+                cancelTransientOverride(ctx)
+                cancelRingtoneOnly()
+                val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.cancel(OVERRIDE_NOTIFICATION_ID)
+                DndStatusService.stop(ctx)
+                refreshPersistentStatus(ctx)
+            }
         }
 
         fun playRingtoneOnly(ctx: Context) {
+            if (!isOverrideEnabled(ctx)) {
+                cancelDisabledOutput(ctx)
+                return
+            }
             try {
-                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-                val r = RingtoneManager.getRingtone(ctx.applicationContext, uri)
-                try { r?.streamType = AudioManager.STREAM_ALARM } catch (_: Exception) { }
-                try {
-                    val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                    val max = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
-                    am.setStreamVolume(AudioManager.STREAM_ALARM, max, 0)
-                } catch (_: Exception) { }
-                r?.play()
-                handler.postDelayed({ try { r?.stop() } catch (_: Exception) { } }, 10000L)
-            } catch (_: Exception) { }
+                synchronized(outputLock) {
+                    if (!isOverrideEnabled(ctx)) {
+                        cancelDisabledOutput(ctx)
+                        return
+                    }
+                    cancelRingtoneOnly()
+                    val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                        ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                    val r = RingtoneManager.getRingtone(ctx.applicationContext, uri)
+                    activeRingtone = r
+                    try { r?.streamType = AudioManager.STREAM_ALARM } catch (_: Exception) { }
+                    try {
+                        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                        val max = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+                        am.setStreamVolume(AudioManager.STREAM_ALARM, max, 0)
+                    } catch (_: Exception) { }
+                    r?.play()
+                    val stopRunnable = Runnable { synchronized(outputLock) { cancelRingtoneOnly() } }
+                    pendingRingtoneStop = stopRunnable
+                    handler.postDelayed(stopRunnable, 10000L)
+                }
+            } catch (_: Exception) {
+                cancelRingtoneOnly()
+            }
         }
 
-        private fun vibrate(ctx: Context) {
-            val vib = ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator ?: return
+        private fun cancelRingtoneOnly() {
+            synchronized(outputLock) {
+                pendingRingtoneStop?.let { handler.removeCallbacks(it) }
+                pendingRingtoneStop = null
+                try { activeRingtone?.stop() } catch (_: Exception) { }
+                activeRingtone = null
+            }
+        }
+
+        fun isDndActive(ctx: Context): Boolean {
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            return nm.currentInterruptionFilter == NotificationManager.INTERRUPTION_FILTER_PRIORITY
+        }
+
+        fun shouldShowPersistentStatus(ctx: Context): Boolean =
+            shouldShowPersistentStatus(
+                overrideEnabled = isOverrideEnabled(ctx),
+                serviceConnected = serviceConnected,
+                dndActive = isDndActive(ctx),
+            )
+
+        fun shouldShowPersistentStatus(
+            overrideEnabled: Boolean,
+            serviceConnected: Boolean,
+            dndActive: Boolean,
+        ): Boolean = overrideEnabled && serviceConnected && dndActive
+
+        fun refreshPersistentStatus(ctx: Context) {
+            if (refreshingPersistentStatus) return
+            refreshingPersistentStatus = true
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    vib.vibrate(VibrationEffect.createOneShot(3000L, VibrationEffect.DEFAULT_AMPLITUDE))
+                if (shouldShowPersistentStatus(ctx)) {
+                    DndStatusService.start(ctx)
                 } else {
-                    @Suppress("DEPRECATION")
-                    vib.vibrate(3000L)
+                    if (!isOverrideEnabled(ctx)) {
+                        cancelTransientOverride(ctx)
+                        val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                        nm.cancel(OVERRIDE_NOTIFICATION_ID)
+                        DndStatusService.stop(ctx)
+                    } else {
+                        DndStatusService.stop(ctx)
+                    }
                 }
-            } catch (_: Exception) { }
+            } finally {
+                refreshingPersistentStatus = false
+            }
+        }
+
+        fun showPersistentStatus(ctx: Context) {
+            if (!isOverrideEnabled(ctx)) {
+                cancelDisabledOutput(ctx)
+                return
+            }
+            refreshPersistentStatus(ctx)
+        }
+
+        fun clearPersistentStatus(ctx: Context) {
+            if (!isOverrideEnabled(ctx)) {
+                cancelDisabledOutput(ctx)
+                return
+            }
+            refreshPersistentStatus(ctx)
         }
 
         private fun wakeScreen(ctx: Context) {
@@ -143,26 +271,6 @@ class DndOverrideService : NotificationListenerService() {
                 wl.acquire(10 * 1000L)
             } catch (_: Exception) { }
         }
-
-        fun createStatusChannel(ctx: Context) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                val ch = NotificationChannel(STATUS_CHANNEL, "DnD Override Status", NotificationManager.IMPORTANCE_HIGH)
-                ch.description = "Shows when DnD override is active"
-                ch.setShowBadge(false)
-                ch.enableVibration(false)
-                ch.setSound(null, null)
-                nm.createNotificationChannel(ch)
-            }
-        }
-
-        fun showPersistentStatus(ctx: Context) {
-            DndStatusService.start(ctx)
-        }
-
-        fun clearPersistentStatus(ctx: Context) {
-            DndStatusService.stop(ctx)
-        }
     }
 
     private var lastKey: String? = null
@@ -171,47 +279,34 @@ class DndOverrideService : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         serviceConnected = true
-        // If DnD already active, show persistent notification.
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (nm.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL) {
-            showPersistentStatus(this)
-        }
+        refreshPersistentStatus(this)
     }
 
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
         serviceConnected = false
-        clearPersistentStatus(this)
+        refreshPersistentStatus(this)
     }
 
     override fun onInterruptionFilterChanged(interruptionFilter: Int) {
         super.onInterruptionFilterChanged(interruptionFilter)
-        if (interruptionFilter == NotificationManager.INTERRUPTION_FILTER_ALL) {
-            clearPersistentStatus(this)
-        } else {
-            showPersistentStatus(this)
-        }
+        refreshPersistentStatus(this)
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        // Ensure persistent status notification is shown/cleared based on DnD state.
-        if (nm.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL) {
-            showPersistentStatus(this)
-        } else {
-            clearPersistentStatus(this)
-        }
+        refreshPersistentStatus(this)
         val isOwn = sbn.packageName == packageName
-        // Skip our persistent status notification and other own notifications that aren't tests.
-        val isPersistent = sbn.notification.extras?.getBoolean(PERSISTENT_EXTRA, false) == true
-        if (isOwn && isPersistent) return
-        // For real (non-own) notifications, only act while DnD is active.
-        if (!isOwn) {
-            if (nm.currentInterruptionFilter == NotificationManager.INTERRUPTION_FILTER_ALL) {
-                lastDebugInfo = "SKIPPED: DnD not active (real notif)"
-                return
-            }
+        // Own persistent, transient, test, and diagnostic notifications never retrigger keywords.
+        if (isOwn) return
+        if (!isOverrideEnabled(this)) {
+            cancelDisabledOutput(this)
+            return
+        }
+        // Only keyword-scan incoming notifications while DnD Priority is active.
+        if (!isDndActive(this)) {
+            lastDebugInfo = "SKIPPED: DnD Priority not active (real notif)"
+            return
         }
         // Skip incoming calls.
         if (sbn.notification.category == Notification.CATEGORY_CALL) return
@@ -233,13 +328,11 @@ class DndOverrideService : NotificationListenerService() {
             lastDebugInfo = "NO MATCH: combined=[$combined] keywords=$keywords"
             return
         }
-        val useRingtone = sbn.notification.extras?.getBoolean(RINGTONE_EXTRA, false) == true
-        val soundUri = resolveSound(this, sbn)
-        lastDebugInfo = "MATCHED: [$matchedKw] sound=${soundUri ?: "default"} combined=[$combined]"
+        lastDebugInfo = "MATCHED: [$matchedKw] combined=[$combined]"
 
         lastKey = sbn.key
         lastTime = now
-        triggerOverride(this, soundUri, useRingtone)
+        triggerOverride(this)
     }
 
     private fun extractText(n: Notification): String {

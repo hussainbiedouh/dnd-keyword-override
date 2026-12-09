@@ -48,3 +48,6 @@ app.*.map.json
 
 # Local properties
 local.properties
+
+# Local OpenCode MCP config (contains secrets)
+opencode.jsonc

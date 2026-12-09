@@ -35,6 +35,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   List<String> _keywords = [];
   bool _notifAccess = false;
   bool _serviceConnected = false;
+  bool _overrideEnabled = true;
+  bool _dndPolicyAccess = false;
   bool _batteryIgnored = false;
   final TextEditingController _input = TextEditingController();
   final TextEditingController _testInput = TextEditingController();
@@ -65,13 +67,29 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _refresh() async {
+    if (!mounted) return;
     setState(() => _loading = true);
     final errs = <String>[];
     try {
       final kws = await _channel.invokeMethod<List<dynamic>>('getKeywords');
+      if (!mounted) return;
       setState(() => _keywords = (kws ?? []).map((e) => e.toString()).toList());
     } catch (e) {
       errs.add('keywords: $e');
+    }
+    try {
+      final enabled = await _channel.invokeMethod<bool>('isOverrideEnabled');
+      if (!mounted) return;
+      setState(() => _overrideEnabled = enabled ?? true);
+    } catch (e) {
+      errs.add('overrideEnabled: $e');
+    }
+    try {
+      final dndPolicy = await _channel.invokeMethod<bool>('isDndAccessGranted');
+      if (!mounted) return;
+      setState(() => _dndPolicyAccess = dndPolicy ?? false);
+    } catch (e) {
+      errs.add('dndPolicy: $e');
     }
     // Retry a few times for notification access / service connection, since
     // on Xiaomi HyperOS the service may take a moment to bind after granting.
@@ -86,7 +104,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         errs.add('notifAccess: $e');
       }
       if (i < 2) await Future.delayed(const Duration(milliseconds: 500));
+      if (!mounted) return;
     }
+    if (!mounted) return;
     setState(() {
       _notifAccess = na;
       _serviceConnected = sc;
@@ -94,10 +114,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
     try {
       final bi = await _channel.invokeMethod<bool>('isIgnoringBatteryOptimizations');
+      if (!mounted) return;
       setState(() => _batteryIgnored = bi ?? false);
     } catch (e) {
       errs.add('battery: $e');
     }
+    if (!mounted) return;
     setState(() {
       _loading = false;
       _error = errs.isEmpty ? null : errs.join('; ');
@@ -129,8 +151,34 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _setOverrideEnabled(bool enabled) async {
+    try {
+      await _channel.invokeMethod('setOverrideEnabled', {'enabled': enabled});
+      if (!mounted) return;
+      await _refresh();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Update failed: $e')));
+      }
+    }
+  }
+
   Future<void> _openNotifSettings() async {
     await _channel.invokeMethod('openNotificationAccessSettings');
+  }
+
+  Future<void> _requestDndPolicy() async {
+    try {
+      await _channel.invokeMethod('openDndAccessSettings');
+      if (!mounted) return;
+      await Future.delayed(const Duration(seconds: 1));
+      if (!mounted) return;
+      await _refresh();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Update failed: $e')));
+      }
+    }
   }
 
   Future<void> _requestBattery() async {
@@ -140,25 +188,27 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _sendTestNotification({bool ringtone = false}) async {
+    if (!_overrideEnabled) return;
     await _channel.invokeMethod('requestNotificationPermission');
-    final kw = _testInput.text.trim().isEmpty
+    final keyword = _testInput.text.trim().isEmpty
         ? (_keywords.isNotEmpty ? _keywords.first : 'test')
         : _testInput.text.trim();
     try {
-      final ok = await _channel.invokeMethod<bool>('sendTestNotification', {'keyword': kw, 'ringtone': ringtone});
+      final ok = await _channel.invokeMethod<bool>('sendTestNotification', {'keyword': keyword, 'ringtone': ringtone});
       if (!mounted) return;
-      // Give the service a moment to process the notification.
       await Future.delayed(const Duration(seconds: 1));
       String debug = '';
       try {
         debug = await _channel.invokeMethod<String>('getLastDebugInfo') ?? '';
       } catch (_) {}
       if (!mounted) return;
-      final msg = !(_notifAccess && _serviceConnected)
-          ? 'Notification access not active. Enable it first (see Setup).'
-          : (ok != true
-              ? 'Failed to post notification.'
-              : 'Posted "$kw" (${ringtone ? "ringtone" : "notification"} sound). Service: $debug');
+      final msg = !_overrideEnabled
+          ? 'DnD Override is disabled. Enable it first.'
+          : !(_notifAccess && _serviceConnected)
+              ? 'Notification access not active. Enable it first (see Setup).'
+              : (ok != true
+                  ? 'Failed to post test output.'
+                  : 'Sent test output (${ringtone ? "ringtone" : "notification"}). Service: $debug');
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg), duration: const Duration(seconds: 6)));
     } catch (e) {
       if (mounted) {
@@ -166,8 +216,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       }
     }
   }
-
-
 
   @override
   Widget build(BuildContext context) {
@@ -184,6 +232,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
+          SizedBox(
+            width: double.infinity,
+            height: 56,
+            child: FilledButton.icon(
+              onPressed: () => _setOverrideEnabled(!_overrideEnabled),
+              icon: Icon(_overrideEnabled ? Icons.toggle_off : Icons.toggle_on),
+              label: Text(_overrideEnabled ? 'Disable DnD Override' : 'Enable DnD Override'),
+            ),
+          ),
           if (_error != null)
             Card(
               color: Colors.red.shade50,
@@ -192,6 +249,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 child: Text(_error!, style: const TextStyle(color: Colors.red, fontSize: 12)),
               ),
             ),
+          const SizedBox(height: 12),
           _statusCard(),
           const SizedBox(height: 12),
           _keywordsCard(),
@@ -210,21 +268,27 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final ok = _notifAccess || _serviceConnected;
     return Card(
       child: ListTile(
-        leading: Icon(ok ? Icons.check_circle : Icons.error,
-            color: ok ? Colors.green : Colors.red),
-        title: Text(ok
-            ? 'Notification access: GRANTED'
-            : 'Notification access: NOT GRANTED'),
-        subtitle: Text(ok
-            ? (_serviceConnected
-                ? 'Service connected. Monitoring notifications in DnD.'
-                : 'Access granted. Service binding... tap Refresh.')
-            : 'Grant notification access to start monitoring.'),
-        trailing: ok
-            ? (_serviceConnected
-                ? null
-                : TextButton(onPressed: _refresh, child: const Text('Refresh')))
-            : TextButton(onPressed: _openNotifSettings, child: const Text('Grant')),
+        leading: Icon(ok && _overrideEnabled ? Icons.check_circle : Icons.error,
+            color: ok && _overrideEnabled ? Colors.green : Colors.red),
+        title: Text(!_overrideEnabled
+            ? 'DnD Override disabled'
+            : ok
+                ? 'Notification access: GRANTED'
+                : 'Notification access: NOT GRANTED'),
+        subtitle: Text(!_overrideEnabled
+            ? 'No keyword output. Persistent status and test output are off.'
+            : ok
+                ? (_serviceConnected
+                    ? 'Service connected. Keyword output active when DnD Priority is on.'
+                    : 'Access granted. Service binding... tap Refresh.')
+                : 'Grant notification access to start monitoring.'),
+        trailing: !_overrideEnabled
+            ? null
+            : ok
+                ? (_serviceConnected
+                    ? null
+                    : TextButton(onPressed: _refresh, child: const Text('Refresh')))
+                : TextButton(onPressed: _openNotifSettings, child: const Text('Grant')),
       ),
     );
   }
@@ -327,37 +391,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             const Text('Setup (Xiaomi HyperOS)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
             const SizedBox(height: 8),
             _setupRow('Notification access', _notifAccess, _openNotifSettings),
+            _setupRow('DnD policy access', _dndPolicyAccess, _requestDndPolicy),
             _setupRow('Battery optimization ignored', _batteryIgnored, _requestBattery),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton(
-                    onPressed: () async {
-                      await _channel.invokeMethod('showStatusNotification');
-                      if (mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('Status notification shown. Check notification shade.')));
-                      }
-                    },
-                    child: const Text('Show status notification'),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: OutlinedButton(
-                    onPressed: () async {
-                      await _channel.invokeMethod('clearStatusNotification');
-                      if (mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('Status notification cleared.')));
-                      }
-                    },
-                    child: const Text('Clear status notification'),
-                  ),
-                ),
-              ],
-            ),
             const SizedBox(height: 8),
             const Text(
               'Also enable Auto-start and disable battery restrictions for this app in HyperOS Security / Battery settings, '
@@ -385,12 +420,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       child: Padding(
         padding: EdgeInsets.all(16),
         child: Text(
-          'When Do Not Disturb is active, this app monitors incoming notifications. '
-          'If a notification title or body contains any of your keywords, it overrides DnD '
-          'and plays the default notification sound, vibrates, and wakes the screen.\n\n'
-          'When DnD is active, a persistent notification is shown and auto-cleared when DnD is off.'
-          'Matching is case-insensitive and uses "contains". '
-          'DnD policy access is not required (override plays sound directly).',
+          'When DnD Priority mode is active, incoming notifications are checked for keywords. '
+          'A matching notification sends transient DnD Override output, plays sound + vibration, and wakes the screen. '
+          'Keyword matching is case-insensitive and uses contains.\n\n'
+          'Persistent status appears only when DnD Override is enabled, the service is connected, and DnD Priority is active. '
+          'It is removed when any condition is false. DnD policy access is required for bypass-DnD output. '
+          'Test output uses the transient DnD Override channel; ringtone test plays the default ringtone.',
           style: TextStyle(fontSize: 13),
         ),
       ),

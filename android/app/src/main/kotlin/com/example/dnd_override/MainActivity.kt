@@ -1,12 +1,9 @@
 package com.example.dnd_override
 
-import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
@@ -19,6 +16,11 @@ import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
     private val channelName = "dnd_override/channel"
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        DndOverrideService.registerNotificationChannels(this)
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -48,6 +50,12 @@ class MainActivity : FlutterActivity() {
                 }
                 "isNotificationAccessGranted" -> result.success(isNotificationAccessGranted() || DndOverrideService.isServiceConnected())
                 "isServiceConnected" -> result.success(DndOverrideService.isServiceConnected())
+                "isOverrideEnabled" -> result.success(DndOverrideService.isOverrideEnabled(this))
+                "setOverrideEnabled" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: true
+                    DndOverrideService.setOverrideEnabled(this, enabled)
+                    result.success(DndOverrideService.isOverrideEnabled(this))
+                }
                 "getLastDebugInfo" -> result.success(DndOverrideService.lastDebugInfo)
                 "openNotificationAccessSettings" -> {
                     startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
@@ -80,26 +88,14 @@ class MainActivity : FlutterActivity() {
                     result.success(r?.getTitle(this))
                 }
                 "sendTestNotification" -> {
-                    val kw = call.argument<String>("keyword")?.trim().orEmpty().ifEmpty { "test" }
-                    val useRingtone = call.argument<Boolean>("ringtone") ?: false
-                    result.success(postTestNotification(kw, useRingtone))
+                    val keyword = call.argument<String>("keyword")?.trim().orEmpty().ifEmpty { "test" }
+                    val ringtone = call.argument<Boolean>("ringtone") ?: false
+                    result.success(sendTestNotification(keyword, ringtone))
                 }
-                "playTestSound" -> {
-                    DndOverrideService.triggerOverride(this)
-                    result.success(true)
-                }
-                "playTestRingtone" -> {
-                    DndOverrideService.playRingtoneOnly(this)
-                    result.success(true)
-                }
-                "showStatusNotification" -> {
-                    DndOverrideService.showPersistentStatus(this)
-                    result.success(true)
-                }
-                "clearStatusNotification" -> {
-                    DndOverrideService.clearPersistentStatus(this)
-                    result.success(true)
-                }
+                "playTestSound" -> result.success(playTestSound())
+                "playTestRingtone" -> result.success(playTestRingtone())
+                "showStatusNotification" -> result.success(showStatusNotification())
+                "clearStatusNotification" -> result.success(clearStatusNotification())
                 "requestNotificationPermission" -> {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1001)
@@ -119,34 +115,56 @@ class MainActivity : FlutterActivity() {
         return flat.contains("DndOverrideService", ignoreCase = true)
     }
 
-    private fun postTestNotification(keyword: String, useRingtone: Boolean): Boolean {
+    private fun sendTestNotification(keyword: String, ringtone: Boolean): Boolean {
+        if (!DndOverrideService.isOverrideEnabled(this)) {
+            DndOverrideService.cancelDisabledOutput(this)
+            return false
+        }
         return try {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val channel = NotificationChannel("dnd_override_test", "DnD Override Test", NotificationManager.IMPORTANCE_HIGH)
-                channel.setSound(android.provider.Settings.System.DEFAULT_NOTIFICATION_URI, null)
-                nm.createNotificationChannel(channel)
-            }
-            val extras = Bundle()
-            extras.putBoolean("dnd_override_test", true)
-            extras.putBoolean(DndOverrideService.RINGTONE_EXTRA, useRingtone)
-            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                Notification.Builder(this, "dnd_override_test")
+            if (ringtone) {
+                DndOverrideService.playRingtoneOnly(this)
             } else {
-                Notification.Builder(this)
+                DndOverrideService.triggerOverride(this, keepVisible = true)
             }
-            val notification = builder
-                .setContentTitle(keyword)
-                .setContentText(keyword)
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setExtras(extras)
-                .setDefaults(Notification.DEFAULT_ALL)
-                .setAutoCancel(true)
-                .build()
-            nm.notify(9999, notification)
             true
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             false
         }
+    }
+
+    private fun playTestSound(): Boolean {
+        if (!DndOverrideService.isOverrideEnabled(this)) {
+            DndOverrideService.cancelDisabledOutput(this)
+            return false
+        }
+        DndOverrideService.triggerOverride(this)
+        return true
+    }
+
+    private fun playTestRingtone(): Boolean {
+        if (!DndOverrideService.isOverrideEnabled(this)) {
+            DndOverrideService.cancelDisabledOutput(this)
+            return false
+        }
+        DndOverrideService.playRingtoneOnly(this)
+        return true
+    }
+
+    private fun showStatusNotification(): Boolean {
+        if (!DndOverrideService.isOverrideEnabled(this)) {
+            DndOverrideService.cancelDisabledOutput(this)
+            return false
+        }
+        DndOverrideService.showPersistentStatus(this)
+        return true
+    }
+
+    private fun clearStatusNotification(): Boolean {
+        if (!DndOverrideService.isOverrideEnabled(this)) {
+            DndOverrideService.cancelDisabledOutput(this)
+            return false
+        }
+        DndOverrideService.clearPersistentStatus(this)
+        return true
     }
 }
