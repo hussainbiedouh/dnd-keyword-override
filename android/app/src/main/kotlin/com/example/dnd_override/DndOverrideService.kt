@@ -208,7 +208,7 @@ class DndOverrideService : NotificationListenerService() {
 
         fun isDndActive(ctx: Context): Boolean {
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            return nm.currentInterruptionFilter == NotificationManager.INTERRUPTION_FILTER_PRIORITY
+            return nm.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL
         }
 
         fun shouldShowPersistentStatus(ctx: Context): Boolean =
@@ -230,15 +230,14 @@ class DndOverrideService : NotificationListenerService() {
             try {
                 if (shouldShowPersistentStatus(ctx)) {
                     DndStatusService.start(ctx)
+                    DndStatusService.showNotification(ctx)
+                } else if (!isOverrideEnabled(ctx)) {
+                    cancelTransientOverride(ctx)
+                    val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    nm.cancel(OVERRIDE_NOTIFICATION_ID)
+                    DndStatusService.hideNotification(ctx)
                 } else {
-                    if (!isOverrideEnabled(ctx)) {
-                        cancelTransientOverride(ctx)
-                        val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                        nm.cancel(OVERRIDE_NOTIFICATION_ID)
-                        DndStatusService.stop(ctx)
-                    } else {
-                        DndStatusService.stop(ctx)
-                    }
+                    DndStatusService.hideNotification(ctx)
                 }
             } finally {
                 refreshingPersistentStatus = false
