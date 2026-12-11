@@ -36,6 +36,14 @@ class DndStatusService : Service() {
         fun hideNotification(ctx: Context) {
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.cancel(NOTIF_ID)
+            // Trigger refreshVisibility on the running service instance
+            // to call stopForeground(STOP_FOREGROUND_HIDE) and suppress
+            // the FGS placeholder on OEMs like HyperOS.
+            if (serviceRunning) {
+                val intent = Intent(ctx, DndStatusService::class.java)
+                intent.action = "REFRESH_VISIBILITY"
+                ctx.startService(intent)
+            }
         }
 
         fun showNotification(ctx: Context) {
@@ -72,6 +80,11 @@ class DndStatusService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         serviceRunning = true
+        // REFRESH_VISIBILITY: just re-evaluate notification visibility.
+        if (intent?.action == "REFRESH_VISIBILITY") {
+            refreshVisibility()
+            return START_STICKY
+        }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         try {
             val n = buildNotification(this)
@@ -90,12 +103,16 @@ class DndStatusService : Service() {
         return START_STICKY
     }
 
-    private fun refreshVisibility() {
+    fun refreshVisibility() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (DndOverrideService.shouldShowPersistentStatus(this)) {
             nm.notify(NOTIF_ID, buildNotification(this))
         } else {
             nm.cancel(NOTIF_ID)
+            // Hide the FGS notification so it does not reappear in the shade.
+            // Service stays alive to detect DnD turning on.
+            @Suppress("DEPRECATION")
+            stopForeground(true)
         }
     }
 
