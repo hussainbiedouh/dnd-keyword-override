@@ -13,12 +13,25 @@ void _mockChannel(
   bool testMatched = true,
   bool notifAccess = true,
   bool serviceConnected = true,
+  List<String> suppressKeywords = const <String>[],
+  bool testSuppressed = false,
 }) {
+  final suppress = suppressKeywords.toList();
   TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(_channel, (call) async {
     calls.add(call);
     switch (call.method) {
       case 'getKeywords':
         return <String>[];
+      case 'getSuppressKeywords':
+        return suppress.toList();
+      case 'addSuppressKeyword':
+        final kw = (call.arguments as Map)['keyword'] as String;
+        suppress.add(kw);
+        return suppress.toList();
+      case 'removeSuppressKeyword':
+        final kw = (call.arguments as Map)['keyword'] as String;
+        suppress.remove(kw);
+        return suppress.toList();
       case 'isOverrideEnabled':
         return overrideEnabled;
       case 'isDndAccessGranted':
@@ -32,7 +45,7 @@ void _mockChannel(
       case 'requestNotificationPermission':
         return true;
       case 'sendTestNotification':
-        return <String, dynamic>{'matched': testMatched, 'posted': testMatched};
+        return <String, dynamic>{'matched': testMatched, 'posted': testMatched, 'suppressed': testSuppressed};
     }
     return null;
   });
@@ -98,12 +111,14 @@ void main() {
     calls.clear();
 
     final sendTest = find.text('Send test notification');
-    await tester.ensureVisible(sendTest);
+    await tester.scrollUntilVisible(sendTest, 200, scrollable: find.byType(Scrollable).first);
+    await tester.pumpAndSettle();
     await tester.tap(sendTest);
     await tester.pump();
 
     final ringtoneTest = find.text('Ringtone test');
-    await tester.ensureVisible(ringtoneTest);
+    await tester.scrollUntilVisible(ringtoneTest, 200, scrollable: find.byType(Scrollable).first);
+    await tester.pumpAndSettle();
     await tester.tap(ringtoneTest);
     await tester.pump();
 
@@ -122,12 +137,29 @@ void main() {
     await tester.pumpAndSettle();
 
     final sendTest = find.text('Send test notification');
-    await tester.ensureVisible(sendTest);
+    await tester.scrollUntilVisible(sendTest, 200, scrollable: find.byType(Scrollable).first);
+    await tester.pumpAndSettle();
     await tester.tap(sendTest);
     await tester.pumpAndSettle();
 
     expect(find.textContaining('matched.'), findsOneWidget);
     expect(find.textContaining('not in the allowed list'), findsNothing);
+  });
+
+  testWidgets('suppress keywords card renders and add invokes channel', (WidgetTester tester) async {
+    final calls = <MethodCall>[];
+    _mockChannel(tester, overrideEnabled: true, calls: calls);
+    await tester.pumpWidget(const DndOverrideApp());
+    await tester.pumpAndSettle();
+
+    expect(find.text('Suppress keywords'), findsOneWidget);
+    expect(find.text('If any of these appear, the notification will NOT override DnD (even if a trigger keyword matches).'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField).at(1), 'eggs');
+    await tester.tap(find.text('Add').at(1));
+    await tester.pumpAndSettle();
+
+    expect(calls.any((c) => c.method == 'addSuppressKeyword' && (c.arguments as Map)['keyword'] == 'eggs'), isTrue);
   });
 
   testWidgets('access granted but service not bound reports not bound', (WidgetTester tester) async {
@@ -140,7 +172,8 @@ void main() {
     expect(find.textContaining('NOT GRANTED'), findsNothing);
 
     final sendTest = find.text('Send test notification');
-    await tester.ensureVisible(sendTest);
+    await tester.scrollUntilVisible(sendTest, 200, scrollable: find.byType(Scrollable).first);
+    await tester.pumpAndSettle();
     await tester.tap(sendTest);
     await tester.pumpAndSettle();
 
@@ -157,7 +190,8 @@ void main() {
 
     calls.clear();
     final sendTest = find.text('Send test notification');
-    await tester.ensureVisible(sendTest);
+    await tester.scrollUntilVisible(sendTest, 200, scrollable: find.byType(Scrollable).first);
+    await tester.pumpAndSettle();
     await tester.tap(sendTest);
     await tester.pumpAndSettle();
 

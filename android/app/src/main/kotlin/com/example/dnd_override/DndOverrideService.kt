@@ -22,6 +22,7 @@ class DndOverrideService : NotificationListenerService() {
     companion object {
         const val PREFS_NAME = "dnd_override_prefs"
         const val KEY_KEYWORDS = "keywords"
+        const val KEY_SUPPRESS_KEYWORDS = "suppressKeywords"
         const val KEY_OVERRIDE_ENABLED = "overrideEnabled"
         const val OVERRIDE_CHANNEL_ID = "dnd_override_alerts_v2"
         const val OVERRIDE_NOTIFICATION_ID = 7002
@@ -67,6 +68,13 @@ class DndOverrideService : NotificationListenerService() {
             prefs(ctx).edit().putStringSet(KEY_KEYWORDS, keywords.toSet()).apply()
         }
 
+        fun getSuppressKeywords(ctx: Context): List<String> =
+            prefs(ctx).getStringSet(KEY_SUPPRESS_KEYWORDS, emptySet())?.sorted() ?: emptyList()
+
+        fun setSuppressKeywords(ctx: Context, keywords: List<String>) {
+            prefs(ctx).edit().putStringSet(KEY_SUPPRESS_KEYWORDS, keywords.toSet()).apply()
+        }
+
         // Same normalization + contains rule used for real notifications in onNotificationPosted.
         fun matchesKeyword(text: String, keywords: List<String>): Boolean {
             val normalized = normalizeArabic(text.trim()).lowercase(Locale.ROOT)
@@ -79,6 +87,12 @@ class DndOverrideService : NotificationListenerService() {
 
         fun matchesAllowedKeyword(ctx: Context, text: String): Boolean =
             matchesKeyword(text, getKeywords(ctx))
+
+        fun matchesAllowedSuppressKeyword(ctx: Context, text: String): Boolean =
+            matchesKeyword(text, getSuppressKeywords(ctx))
+
+        fun shouldOverride(text: String, triggers: List<String>, suppress: List<String>): Boolean =
+            matchesKeyword(text, triggers) && !matchesKeyword(text, suppress)
 
         fun isOverrideEnabled(ctx: Context): Boolean =
             prefs(ctx).getBoolean(KEY_OVERRIDE_ENABLED, true)
@@ -429,6 +443,8 @@ class DndOverrideService : NotificationListenerService() {
         val now = System.currentTimeMillis()
         val rawText = try { extractText(sbn.notification) } catch (_: Exception) { return }
         val combined = normalizeArabic(rawText).lowercase(Locale.ROOT)
+        // Suppress wins over trigger keywords (same normalize+contains rule).
+        if (matchesKeyword(combined, getSuppressKeywords(this))) return
         if (isDuplicateNotification(sbn.key, combined, now, lastKey, lastText, lastTime)) return
 
         val matchedKw = keywords.firstOrNull { combined.contains(normalizeArabic(it).lowercase(Locale.ROOT)) }

@@ -34,6 +34,31 @@ class DndOverrideServiceTest {
     }
 
     @Test
+    fun suppressKeywordMatchUsesSameContainsRule() {
+        assertTrue(DndOverrideService.matchesKeyword("Eggs and toast", listOf("eggs")))
+        assertTrue(DndOverrideService.matchesKeyword("please no EGGS", listOf("eggs")))
+        assertFalse(DndOverrideService.matchesKeyword("toast only", listOf("eggs")))
+    }
+
+    @Test
+    fun shouldOverrideRequiresTriggerAndNoSuppress() {
+        val triggers = listOf("mom")
+        val suppress = listOf("eggs")
+        assertTrue(DndOverrideService.shouldOverride("call mom", triggers, emptyList()))
+        assertFalse(DndOverrideService.shouldOverride("eggs for dinner", triggers, suppress))
+        assertFalse(DndOverrideService.shouldOverride("mom brought eggs", triggers, suppress))
+        assertFalse(DndOverrideService.shouldOverride("nothing here", triggers, suppress))
+    }
+
+    @Test
+    fun shouldOverrideUsesArabicNormalization() {
+        val triggers = listOf("ماما")
+        val suppress = listOf("بيض")
+        assertTrue(DndOverrideService.shouldOverride("اتصلت ماما الآن", triggers, emptyList()))
+        assertFalse(DndOverrideService.shouldOverride("ماما جابت بيض", triggers, suppress))
+    }
+
+    @Test
     fun persistentStatusRequiresAllConditions() {
         val booleanValues = listOf(false, true)
         var checkedCases = 0

@@ -33,12 +33,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   static const _channel = MethodChannel('dnd_override/channel');
 
   List<String> _keywords = [];
+  List<String> _suppressKeywords = [];
   bool _notifAccess = false;
   bool _serviceConnected = false;
   bool _overrideEnabled = true;
   bool _dndPolicyAccess = false;
   bool _batteryIgnored = false;
   final TextEditingController _input = TextEditingController();
+  final TextEditingController _suppressInput = TextEditingController();
   final TextEditingController _testInput = TextEditingController();
   bool _loading = true;
 
@@ -59,6 +61,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _input.dispose();
+    _suppressInput.dispose();
     _testInput.dispose();
     super.dispose();
   }
@@ -80,6 +83,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       setState(() => _keywords = (kws ?? []).map((e) => e.toString()).toList());
     } catch (e) {
       errs.add('keywords: $e');
+    }
+    try {
+      final skws = await _channel.invokeMethod<List<dynamic>>('getSuppressKeywords');
+      if (!mounted) return;
+      setState(() => _suppressKeywords = (skws ?? []).map((e) => e.toString()).toList());
+    } catch (e) {
+      errs.add('suppressKeywords: $e');
     }
     try {
       final enabled = await _channel.invokeMethod<bool>('isOverrideEnabled');
@@ -147,6 +157,31 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _remove(String kw) async {
     try {
       await _channel.invokeMethod('removeKeyword', {'keyword': kw});
+      await _refresh();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Remove failed: $e')));
+      }
+    }
+  }
+
+  Future<void> _addSuppress() async {
+    final v = _suppressInput.text.trim();
+    if (v.isEmpty) return;
+    try {
+      await _channel.invokeMethod('addSuppressKeyword', {'keyword': v});
+      _suppressInput.clear();
+      await _refresh();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Add failed: $e')));
+      }
+    }
+  }
+
+  Future<void> _removeSuppress(String kw) async {
+    try {
+      await _channel.invokeMethod('removeSuppressKeyword', {'keyword': kw});
       await _refresh();
     } catch (e) {
       if (mounted) {
@@ -228,15 +263,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       if (!mounted) return;
       final matched = res?['matched'] == true;
       final posted = res?['posted'] == true;
+      final suppressed = res?['suppressed'] == true;
       final msg = !_serviceConnected
           ? (posted
               ? 'Access granted and output played, but the listener service is not bound yet. Tap Refresh.'
               : 'Access granted, but the listener service is not bound yet. Tap Refresh, then try again.')
-          : !matched
-              ? 'Test word "$keyword" is not in the allowed list. No sound played.'
-              : posted
-                  ? 'Test word "$keyword" matched. ${ringtone ? "Ringtone" : "Notification"} played.'
-                  : 'Test word "$keyword" matched but output failed (notifications may be blocked for this app).';
+          : suppressed
+              ? 'Test word "$keyword" was suppressed (matches a suppress keyword). No sound played.'
+              : !matched
+                  ? 'Test word "$keyword" is not in the allowed list. No sound played.'
+                  : posted
+                      ? 'Test word "$keyword" matched. ${ringtone ? "Ringtone" : "Notification"} played.'
+                      : 'Test word "$keyword" matched but output failed (notifications may be blocked for this app).';
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg), duration: const Duration(seconds: 6)));
     } catch (e) {
       if (mounted) {
@@ -281,6 +319,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           _statusCard(),
           const SizedBox(height: 12),
           _keywordsCard(),
+          const SizedBox(height: 12),
+          _suppressKeywordsCard(),
           const SizedBox(height: 12),
           _testCard(),
           const SizedBox(height: 12),
@@ -358,6 +398,56 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     .map((k) => Chip(
                           label: Text(k),
                           onDeleted: () => _remove(k),
+                        ))
+                    .toList(),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _suppressKeywordsCard() {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Suppress keywords', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+            const SizedBox(height: 8),
+            const Text(
+              'If any of these appear, the notification will NOT override DnD (even if a trigger keyword matches).',
+              style: TextStyle(fontSize: 12, color: Colors.grey),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _suppressInput,
+                    decoration: const InputDecoration(
+                      hintText: 'Enter suppress keyword (e.g. eggs)',
+                      border: OutlineInputBorder(),
+                    ),
+                    onSubmitted: (_) => _addSuppress(),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                ElevatedButton(onPressed: _addSuppress, child: const Text('Add')),
+              ],
+            ),
+            const SizedBox(height: 12),
+            if (_suppressKeywords.isEmpty)
+              const Text('No suppress keywords.', style: TextStyle(color: Colors.grey))
+            else
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: _suppressKeywords
+                    .map((k) => Chip(
+                          label: Text(k),
+                          onDeleted: () => _removeSuppress(k),
                         ))
                     .toList(),
               ),
@@ -450,7 +540,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         child: Text(
           'When DnD Priority mode is active, incoming notifications are checked for keywords. '
           'A matching notification sends transient DnD Override output, plays sound + vibration, and wakes the screen. '
-          'Keyword matching is case-insensitive and uses contains.\n\n'
+          'Keyword matching is case-insensitive and uses contains. '
+          'Suppress keywords win over trigger keywords.\n\n'
           'Persistent status appears only when DnD Override is enabled, the service is connected, and DnD Priority is active. '
           'It is removed when any condition is false. DnD policy access is required for bypass-DnD output. '
           'Test output uses the transient DnD Override channel; ringtone test plays the default ringtone.',

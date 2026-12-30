@@ -42,6 +42,23 @@ class MainActivity : FlutterActivity() {
                     DndOverrideService.setKeywords(this, set.toList())
                     result.success(DndOverrideService.getKeywords(this))
                 }
+                "getSuppressKeywords" -> result.success(DndOverrideService.getSuppressKeywords(this))
+                "addSuppressKeyword" -> {
+                    val kw = call.argument<String>("keyword")?.trim().orEmpty()
+                    if (kw.isNotEmpty()) {
+                        val set = DndOverrideService.getSuppressKeywords(this).toMutableSet()
+                        set.add(kw)
+                        DndOverrideService.setSuppressKeywords(this, set.toList())
+                    }
+                    result.success(DndOverrideService.getSuppressKeywords(this))
+                }
+                "removeSuppressKeyword" -> {
+                    val kw = call.argument<String>("keyword").orEmpty()
+                    val set = DndOverrideService.getSuppressKeywords(this).toMutableSet()
+                    set.remove(kw)
+                    DndOverrideService.setSuppressKeywords(this, set.toList())
+                    result.success(DndOverrideService.getSuppressKeywords(this))
+                }
                 "isNotificationAccessGranted" -> result.success(isNotificationAccessGranted())
                 "isServiceConnected" -> result.success(DndOverrideService.isServiceConnected())
                 "isOverrideEnabled" -> result.success(DndOverrideService.isOverrideEnabled(this))
@@ -116,15 +133,17 @@ class MainActivity : FlutterActivity() {
     private fun runTestOutput(keyword: String, ringtone: Boolean): Map<String, Any> {
         if (!DndOverrideService.isOverrideEnabled(this)) {
             DndOverrideService.cancelDisabledOutput(this)
-            return mapOf("matched" to false, "posted" to false)
+            return mapOf("matched" to false, "posted" to false, "suppressed" to false)
         }
-        // Test output must obey the allowed list: no match means no sound, no notification.
-        if (!DndOverrideService.matchesAllowedKeyword(this, keyword)) {
-            return mapOf("matched" to false, "posted" to false)
+        // Test output must obey the allowed list and suppress list.
+        val triggerMatched = DndOverrideService.matchesAllowedKeyword(this, keyword)
+        val suppressed = triggerMatched && DndOverrideService.matchesAllowedSuppressKeyword(this, keyword)
+        if (!triggerMatched || suppressed) {
+            return mapOf("matched" to false, "posted" to false, "suppressed" to suppressed)
         }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val notificationsEnabled = Build.VERSION.SDK_INT < Build.VERSION_CODES.N || nm.areNotificationsEnabled()
-        if (!notificationsEnabled) return mapOf("matched" to true, "posted" to false)
+        if (!notificationsEnabled) return mapOf("matched" to true, "posted" to false, "suppressed" to false)
         val posted = try {
             if (ringtone) {
                 DndOverrideService.playRingtoneOnly(this)
@@ -135,6 +154,6 @@ class MainActivity : FlutterActivity() {
         } catch (_: Exception) {
             false
         }
-        return mapOf("matched" to true, "posted" to posted)
+        return mapOf("matched" to true, "posted" to posted, "suppressed" to false)
     }
 }
