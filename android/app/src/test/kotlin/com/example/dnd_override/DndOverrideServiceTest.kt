@@ -1,5 +1,6 @@
 package com.example.dnd_override
 
+import android.app.NotificationManager
 import android.content.ContextWrapper
 import android.content.SharedPreferences
 import org.junit.Assert.assertEquals
@@ -24,6 +25,15 @@ class DndOverrideServiceTest {
 
 
     @Test
+    fun testKeywordMatchObeysAllowedList() {
+        val keywords = listOf("mom", "urgent")
+        assertTrue(DndOverrideService.matchesKeyword("Mom", keywords))
+        assertTrue(DndOverrideService.matchesKeyword("MOMMY urgent", keywords))
+        assertFalse(DndOverrideService.matchesKeyword("random", keywords))
+        assertFalse(DndOverrideService.matchesKeyword("", keywords))
+    }
+
+    @Test
     fun persistentStatusRequiresAllConditions() {
         val booleanValues = listOf(false, true)
         var checkedCases = 0
@@ -43,6 +53,32 @@ class DndOverrideServiceTest {
             }
         }
         assertEquals(8, checkedCases)
+    }
+
+    @Test
+    fun duplicateNotificationRequiresSameKeyTextAndWindow() {
+        val key = "0|com.example|1|null|1000"
+        val now = 10_000L
+        assertTrue(DndOverrideService.isDuplicateNotification(key, "hello", now, key, "hello", now - 4999L))
+        assertFalse(DndOverrideService.isDuplicateNotification(key, "new message", now, key, "hello", now - 1000L))
+        assertFalse(DndOverrideService.isDuplicateNotification(key, "hello", now, key, "hello", now - 6000L))
+        assertFalse(DndOverrideService.isDuplicateNotification("other-key", "hello", now, key, "hello", now - 1000L))
+    }
+
+    @Test
+    fun dndFilterActiveExcludesAllAndUnknown() {
+        assertFalse(DndOverrideService.isDndFilterActive(NotificationManager.INTERRUPTION_FILTER_ALL))
+        assertFalse(DndOverrideService.isDndFilterActive(0))
+        assertTrue(DndOverrideService.isDndFilterActive(NotificationManager.INTERRUPTION_FILTER_PRIORITY))
+        assertTrue(DndOverrideService.isDndFilterActive(NotificationManager.INTERRUPTION_FILTER_NONE))
+    }
+
+    @Test
+    fun getKeywordsReturnsSortedOrder() {
+        val prefs = FakeSharedPreferences()
+        prefs.values["keywords"] = mutableSetOf("zzz", "aaa", "mom")
+        val ctx = FakeContext(prefs)
+        assertEquals(listOf("aaa", "mom", "zzz"), DndOverrideService.getKeywords(ctx))
     }
 
     private class FakeContext(private val prefs: SharedPreferences) : ContextWrapper(null) {

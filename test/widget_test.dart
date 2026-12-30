@@ -10,6 +10,9 @@ void _mockChannel(
   WidgetTester tester, {
   required bool overrideEnabled,
   required List<MethodCall> calls,
+  bool testMatched = true,
+  bool notifAccess = true,
+  bool serviceConnected = true,
 }) {
   TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(_channel, (call) async {
     calls.add(call);
@@ -21,17 +24,15 @@ void _mockChannel(
       case 'isDndAccessGranted':
         return false;
       case 'isNotificationAccessGranted':
-        return true;
+        return notifAccess;
       case 'isServiceConnected':
-        return true;
+        return serviceConnected;
       case 'isIgnoringBatteryOptimizations':
         return true;
       case 'requestNotificationPermission':
         return true;
       case 'sendTestNotification':
-        return true;
-      case 'getLastDebugInfo':
-        return '';
+        return <String, dynamic>{'matched': testMatched, 'posted': testMatched};
     }
     return null;
   });
@@ -112,5 +113,55 @@ void main() {
         call.method == 'playTestRingtone' ||
         call.method == 'playTestSound');
     expect(outputCalls, isEmpty);
+  });
+
+  testWidgets('test toast reflects match result', (WidgetTester tester) async {
+    final calls = <MethodCall>[];
+    _mockChannel(tester, overrideEnabled: true, calls: calls, testMatched: true);
+    await tester.pumpWidget(const DndOverrideApp());
+    await tester.pumpAndSettle();
+
+    final sendTest = find.text('Send test notification');
+    await tester.ensureVisible(sendTest);
+    await tester.tap(sendTest);
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('matched.'), findsOneWidget);
+    expect(find.textContaining('not in the allowed list'), findsNothing);
+  });
+
+  testWidgets('access granted but service not bound reports not bound', (WidgetTester tester) async {
+    final calls = <MethodCall>[];
+    _mockChannel(tester, overrideEnabled: true, calls: calls, notifAccess: true, serviceConnected: false);
+    await tester.pumpWidget(const DndOverrideApp());
+    await tester.pump(const Duration(milliseconds: 2000));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('NOT GRANTED'), findsNothing);
+
+    final sendTest = find.text('Send test notification');
+    await tester.ensureVisible(sendTest);
+    await tester.tap(sendTest);
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('not bound'), findsOneWidget);
+    expect(find.textContaining('not active'), findsNothing);
+  });
+
+  testWidgets('no access shows not active and never calls sendTestNotification', (WidgetTester tester) async {
+    final calls = <MethodCall>[];
+    _mockChannel(tester, overrideEnabled: true, calls: calls, notifAccess: false, serviceConnected: false);
+    await tester.pumpWidget(const DndOverrideApp());
+    await tester.pump(const Duration(milliseconds: 2000));
+    await tester.pumpAndSettle();
+
+    calls.clear();
+    final sendTest = find.text('Send test notification');
+    await tester.ensureVisible(sendTest);
+    await tester.tap(sendTest);
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('Notification access not active'), findsOneWidget);
+    expect(calls.where((call) => call.method == 'sendTestNotification'), isEmpty);
   });
 }

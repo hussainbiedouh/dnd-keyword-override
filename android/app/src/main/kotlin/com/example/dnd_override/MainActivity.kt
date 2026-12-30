@@ -4,7 +4,6 @@ import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -43,12 +42,7 @@ class MainActivity : FlutterActivity() {
                     DndOverrideService.setKeywords(this, set.toList())
                     result.success(DndOverrideService.getKeywords(this))
                 }
-                "setKeywords" -> {
-                    val list = call.argument<List<String>>("keywords") ?: emptyList()
-                    DndOverrideService.setKeywords(this, list)
-                    result.success(DndOverrideService.getKeywords(this))
-                }
-                "isNotificationAccessGranted" -> result.success(isNotificationAccessGranted() || DndOverrideService.isServiceConnected())
+                "isNotificationAccessGranted" -> result.success(isNotificationAccessGranted())
                 "isServiceConnected" -> result.success(DndOverrideService.isServiceConnected())
                 "isOverrideEnabled" -> result.success(DndOverrideService.isOverrideEnabled(this))
                 "setOverrideEnabled" -> {
@@ -56,46 +50,48 @@ class MainActivity : FlutterActivity() {
                     DndOverrideService.setOverrideEnabled(this, enabled)
                     result.success(DndOverrideService.isOverrideEnabled(this))
                 }
-                "getLastDebugInfo" -> result.success(DndOverrideService.lastDebugInfo)
                 "openNotificationAccessSettings" -> {
-                    startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                    result.success(true)
+                    try {
+                        startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.success(false)
+                    }
                 }
                 "isDndAccessGranted" -> {
                     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
                     result.success(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) nm.isNotificationPolicyAccessGranted else true)
                 }
                 "openDndAccessSettings" -> {
-                    startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
-                    result.success(true)
+                    try {
+                        startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.success(false)
+                    }
                 }
                 "isIgnoringBatteryOptimizations" -> {
                     val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                     result.success(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) pm.isIgnoringBatteryOptimizations(packageName) else true)
                 }
                 "requestIgnoreBatteryOptimizations" -> {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                            data = Uri.parse("package:$packageName")
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                data = Uri.parse("package:$packageName")
+                            }
+                            startActivity(intent)
                         }
-                        startActivity(intent)
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.success(false)
                     }
-                    result.success(true)
-                }
-                "getDefaultRingtoneTitle" -> {
-                    val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                    val r = RingtoneManager.getRingtone(this, uri)
-                    result.success(r?.getTitle(this))
                 }
                 "sendTestNotification" -> {
                     val keyword = call.argument<String>("keyword")?.trim().orEmpty().ifEmpty { "test" }
                     val ringtone = call.argument<Boolean>("ringtone") ?: false
-                    result.success(sendTestNotification(keyword, ringtone))
+                    result.success(runTestOutput(keyword, ringtone))
                 }
-                "playTestSound" -> result.success(playTestSound())
-                "playTestRingtone" -> result.success(playTestRingtone())
-                "showStatusNotification" -> result.success(showStatusNotification())
-                "clearStatusNotification" -> result.success(clearStatusNotification())
                 "requestNotificationPermission" -> {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1001)
@@ -108,19 +104,28 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun isNotificationAccessGranted(): Boolean {
-        val flat = Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: return false
-        // Robust check: match either the full component name or just the service class name.
         val cn = ComponentName(this, DndOverrideService::class.java)
-        if (flat.split(":").any { it.equals(cn.flattenToString(), ignoreCase = true) }) return true
-        return flat.contains("DndOverrideService", ignoreCase = true)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            return nm.isNotificationListenerAccessGranted(cn)
+        }
+        val flat = Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: return false
+        return flat.split(":").any { it.equals(cn.flattenToString(), ignoreCase = true) }
     }
 
-    private fun sendTestNotification(keyword: String, ringtone: Boolean): Boolean {
+    private fun runTestOutput(keyword: String, ringtone: Boolean): Map<String, Any> {
         if (!DndOverrideService.isOverrideEnabled(this)) {
             DndOverrideService.cancelDisabledOutput(this)
-            return false
+            return mapOf("matched" to false, "posted" to false)
         }
-        return try {
+        // Test output must obey the allowed list: no match means no sound, no notification.
+        if (!DndOverrideService.matchesAllowedKeyword(this, keyword)) {
+            return mapOf("matched" to false, "posted" to false)
+        }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notificationsEnabled = Build.VERSION.SDK_INT < Build.VERSION_CODES.N || nm.areNotificationsEnabled()
+        if (!notificationsEnabled) return mapOf("matched" to true, "posted" to false)
+        val posted = try {
             if (ringtone) {
                 DndOverrideService.playRingtoneOnly(this)
             } else {
@@ -130,41 +135,6 @@ class MainActivity : FlutterActivity() {
         } catch (_: Exception) {
             false
         }
-    }
-
-    private fun playTestSound(): Boolean {
-        if (!DndOverrideService.isOverrideEnabled(this)) {
-            DndOverrideService.cancelDisabledOutput(this)
-            return false
-        }
-        DndOverrideService.triggerOverride(this)
-        return true
-    }
-
-    private fun playTestRingtone(): Boolean {
-        if (!DndOverrideService.isOverrideEnabled(this)) {
-            DndOverrideService.cancelDisabledOutput(this)
-            return false
-        }
-        DndOverrideService.playRingtoneOnly(this)
-        return true
-    }
-
-    private fun showStatusNotification(): Boolean {
-        if (!DndOverrideService.isOverrideEnabled(this)) {
-            DndOverrideService.cancelDisabledOutput(this)
-            return false
-        }
-        DndOverrideService.showPersistentStatus(this)
-        return true
-    }
-
-    private fun clearStatusNotification(): Boolean {
-        if (!DndOverrideService.isOverrideEnabled(this)) {
-            DndOverrideService.cancelDisabledOutput(this)
-            return false
-        }
-        DndOverrideService.clearPersistentStatus(this)
-        return true
+        return mapOf("matched" to true, "posted" to posted)
     }
 }

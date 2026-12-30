@@ -41,6 +41,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final TextEditingController _input = TextEditingController();
   final TextEditingController _testInput = TextEditingController();
   bool _loading = true;
+
+  // Single source of truth for "access is working": granted in settings, or the
+  // listener service is bound (some OEMs report the grant late or not at all).
+  bool get _hasAccess => _notifAccess || _serviceConnected;
   String? _error;
 
   @override
@@ -99,7 +103,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       try {
         na = await _channel.invokeMethod<bool>('isNotificationAccessGranted') ?? false;
         sc = await _channel.invokeMethod<bool>('isServiceConnected') ?? false;
-        if (na || sc) break;
+        if (na && sc) break;
       } catch (e) {
         errs.add('notifAccess: $e');
       }
@@ -164,7 +168,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _openNotifSettings() async {
-    await _channel.invokeMethod('openNotificationAccessSettings');
+    try {
+      await _channel.invokeMethod('openNotificationAccessSettings');
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Update failed: $e')));
+      }
+    }
   }
 
   Future<void> _requestDndPolicy() async {
@@ -182,33 +192,51 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _requestBattery() async {
-    await _channel.invokeMethod('requestIgnoreBatteryOptimizations');
-    await Future.delayed(const Duration(seconds: 1));
-    await _refresh();
+    try {
+      await _channel.invokeMethod('requestIgnoreBatteryOptimizations');
+      if (!mounted) return;
+      await Future.delayed(const Duration(seconds: 1));
+      if (!mounted) return;
+      await _refresh();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Update failed: $e')));
+      }
+    }
   }
 
   Future<void> _sendTestNotification({bool ringtone = false}) async {
-    if (!_overrideEnabled) return;
-    await _channel.invokeMethod('requestNotificationPermission');
+    if (!_overrideEnabled) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('DnD Override is disabled. Enable it first.')));
+      return;
+    }
+    if (!_hasAccess) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Notification access not active. Enable it first (see Setup).')));
+      return;
+    }
     final keyword = _testInput.text.trim().isEmpty
         ? (_keywords.isNotEmpty ? _keywords.first : 'test')
         : _testInput.text.trim();
     try {
-      final ok = await _channel.invokeMethod<bool>('sendTestNotification', {'keyword': keyword, 'ringtone': ringtone});
+      await _channel.invokeMethod('requestNotificationPermission');
+      final res = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'sendTestNotification',
+        {'keyword': keyword, 'ringtone': ringtone},
+      );
       if (!mounted) return;
-      await Future.delayed(const Duration(seconds: 1));
-      String debug = '';
-      try {
-        debug = await _channel.invokeMethod<String>('getLastDebugInfo') ?? '';
-      } catch (_) {}
-      if (!mounted) return;
-      final msg = !_overrideEnabled
-          ? 'DnD Override is disabled. Enable it first.'
-          : !(_notifAccess && _serviceConnected)
-              ? 'Notification access not active. Enable it first (see Setup).'
-              : (ok != true
-                  ? 'Failed to post test output.'
-                  : 'Sent test output (${ringtone ? "ringtone" : "notification"}). Service: $debug');
+      final matched = res?['matched'] == true;
+      final posted = res?['posted'] == true;
+      final msg = !_serviceConnected
+          ? (posted
+              ? 'Access granted and output played, but the listener service is not bound yet. Tap Refresh.'
+              : 'Access granted, but the listener service is not bound yet. Tap Refresh, then try again.')
+          : !matched
+              ? 'Test word "$keyword" is not in the allowed list. No sound played.'
+              : posted
+                  ? 'Test word "$keyword" matched. ${ringtone ? "Ringtone" : "Notification"} played.'
+                  : 'Test word "$keyword" matched but output failed (notifications may be blocked for this app).';
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg), duration: const Duration(seconds: 6)));
     } catch (e) {
       if (mounted) {
@@ -219,7 +247,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    if (_loading && _keywords.isEmpty && !_notifAccess) {
+    if (_loading && _keywords.isEmpty && !_hasAccess) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
     return Scaffold(
@@ -265,7 +293,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Widget _statusCard() {
-    final ok = _notifAccess || _serviceConnected;
+    final ok = _hasAccess;
     return Card(
       child: ListTile(
         leading: Icon(ok && _overrideEnabled ? Icons.check_circle : Icons.error,
@@ -390,7 +418,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           children: [
             const Text('Setup (Xiaomi HyperOS)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
             const SizedBox(height: 8),
-            _setupRow('Notification access', _notifAccess, _openNotifSettings),
+            _setupRow('Notification access', _hasAccess, _openNotifSettings),
             _setupRow('DnD policy access', _dndPolicyAccess, _requestDndPolicy),
             _setupRow('Battery optimization ignored', _batteryIgnored, _requestBattery),
             const SizedBox(height: 8),
